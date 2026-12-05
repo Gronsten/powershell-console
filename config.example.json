@@ -381,7 +381,25 @@
     "wingetUnelevatedUpgradeIds": [
       "spacelift-io.spacectl"
     ],
-    "wingetUnelevatedShell": "pwsh"
+    "wingetUnelevatedShell": "pwsh",
+    "wingetStagingUpgrades": [
+      {
+        "id": "Bluebeam.Revu.21",
+        "displayName": "Bluebeam Revu 21",
+        "downloadDirectory": "C:\\AppInstall\\packages\\Bluebeam.Revu.21",
+        "installerExtensions": [
+          ".exe",
+          ".msi"
+        ],
+        "installArguments": [],
+        "silentInstall": true,
+        "deleteDownloadAfterSuccess": false,
+        "runUnelevated": false
+      }
+    ],
+    "_comments": {
+      "wingetStagingUpgrades": "When security agents block winget upgrade, download to downloadDirectory then run the installer locally. silentInstall adds /qn and REBOOT=ReallySuppress for MSI when no /q* switch is in installArguments (see Bluebeam Revu 21 deployment guide). Use /qb in installArguments for progress-bar-only UI."
+    }
   },
-  "configVersion": "config.24"
+  "configVersion": "config.25"
 }

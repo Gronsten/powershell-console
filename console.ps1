@@ -7,7 +7,7 @@ param(
 )
 
 # Version constant
-$script:ConsoleVersion = "1.24.1"
+$script:ConsoleVersion = "1.24.9"
 
 # Detect environment based on script path
 $scriptPath = $PSScriptRoot
@@ -679,6 +679,841 @@ function Write-WingetUnelevatedRunnerScripts {
     Set-Content -LiteralPath $RunnerSh -Value $shLines -Encoding UTF8
 }
 
+function Get-WingetStagingUpgradeSettings {
+    <#
+    .SYNOPSIS
+    Returns winget package IDs configured for download-to-staging-directory upgrades.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $map = @{}
+    if (-not $script:Config.PSObject.Properties['packageManager']) {
+        return $map
+    }
+
+    $pm = $script:Config.packageManager
+    if (-not $pm.PSObject.Properties['wingetStagingUpgrades'] -or -not $pm.wingetStagingUpgrades) {
+        return $map
+    }
+
+    foreach ($entry in @($pm.wingetStagingUpgrades)) {
+        if (-not $entry -or -not $entry.PSObject.Properties['id']) {
+            continue
+        }
+
+        $id = [string]$entry.id
+        if ([string]::IsNullOrWhiteSpace($id)) {
+            continue
+        }
+
+        $downloadDirectory = $null
+        if ($entry.PSObject.Properties['downloadDirectory'] -and $entry.downloadDirectory) {
+            $downloadDirectory = [Environment]::ExpandEnvironmentVariables([string]$entry.downloadDirectory)
+        }
+
+        $extensions = @('.exe', '.msi')
+        if ($entry.PSObject.Properties['installerExtensions'] -and $entry.installerExtensions) {
+            $extensions = @($entry.installerExtensions | ForEach-Object { [string]$_ })
+        }
+
+        $installArguments = @()
+        if ($entry.PSObject.Properties['installArguments']) {
+            $rawArgs = $entry.installArguments
+            if ($rawArgs -is [array]) {
+                $installArguments = @($rawArgs | ForEach-Object { [string]$_ })
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace([string]$rawArgs)) {
+                $installArguments = @([string]$rawArgs)
+            }
+        }
+
+        $silentInstall = $true
+        if ($entry.PSObject.Properties['silentInstall']) {
+            $silentInstall = [bool]$entry.silentInstall
+        }
+
+        $map[$id] = [PSCustomObject]@{
+            Id                         = $id
+            DownloadDirectory          = $downloadDirectory
+            InstallerExtensions        = $extensions
+            InstallArguments           = $installArguments
+            SilentInstall              = $silentInstall
+            DeleteDownloadAfterSuccess = ($entry.PSObject.Properties['deleteDownloadAfterSuccess'] -and [bool]$entry.deleteDownloadAfterSuccess)
+            RunUnelevated              = ($entry.PSObject.Properties['runUnelevated'] -and [bool]$entry.runUnelevated)
+            DisplayName                = if ($entry.PSObject.Properties['displayName'] -and $entry.displayName) { [string]$entry.displayName } else { $id }
+        }
+    }
+
+    return $map
+}
+
+function Get-WingetStagingUpgradeForPackage {
+    param([Parameter(Mandatory = $true)][string]$PackageId)
+
+    $settings = Get-WingetStagingUpgradeSettings
+    if ($settings.ContainsKey($PackageId)) {
+        return $settings[$PackageId]
+    }
+
+    return $null
+}
+
+function Add-WingetDownloadWatchPath {
+    param(
+        [System.Collections.Generic.List[string]]$Paths,
+        [string]$Candidate
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        return
+    }
+
+    if ($Paths -notcontains $Candidate) {
+        [void]$Paths.Add($Candidate)
+    }
+}
+
+function Get-WingetDownloadWatchPaths {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PrimaryDirectory,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageId
+    )
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    Add-WingetDownloadWatchPath -Paths $paths -Candidate $PrimaryDirectory
+    Add-WingetDownloadWatchPath -Paths $paths -Candidate (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Downloads')
+
+    foreach ($tempRoot in @($env:TEMP, (Join-Path $env:LOCALAPPDATA 'Temp'))) {
+        if ([string]::IsNullOrWhiteSpace($tempRoot)) {
+            continue
+        }
+
+        Add-WingetDownloadWatchPath -Paths $paths -Candidate (Join-Path $tempRoot 'WinGet')
+        if (Test-Path -LiteralPath $tempRoot) {
+            foreach ($child in (Get-ChildItem -LiteralPath $tempRoot -Directory -ErrorAction SilentlyContinue)) {
+                Add-WingetDownloadWatchPath -Paths $paths -Candidate (Join-Path $child.FullName 'WinGet')
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($PackageId)) {
+        foreach ($watchRoot in @($paths)) {
+            if (-not (Test-Path -LiteralPath $watchRoot)) {
+                continue
+            }
+
+            foreach ($dir in (Get-ChildItem -LiteralPath $watchRoot -Directory -Recurse -ErrorAction SilentlyContinue)) {
+                if ($dir.Name -like "*$PackageId*") {
+                    Add-WingetDownloadWatchPath -Paths $paths -Candidate $dir.FullName
+                }
+            }
+        }
+    }
+
+    return @($paths)
+}
+
+function Test-WingetDownloadActiveFile {
+    param(
+        [System.IO.FileInfo]$File,
+        [string]$PrimaryDirectory,
+        [datetime]$StartedUtc
+    )
+
+    $touchCutoff = $StartedUtc.AddSeconds(-5)
+    if ($File.LastWriteTimeUtc -lt $touchCutoff -and $File.CreationTimeUtc -lt $touchCutoff) {
+        return $false
+    }
+
+    $fullName = $File.FullName
+    if ($fullName -match '\\WinGet\\') {
+        return $true
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($PrimaryDirectory) -and ($fullName -like "$PrimaryDirectory*")) {
+        return $true
+    }
+
+    return $false
+}
+
+function Get-WingetDownloadProgressBytes {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$WatchPaths,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PrimaryDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [datetime]$StartedUtc
+    )
+
+    $largestActive = 0L
+    foreach ($path in $WatchPaths) {
+        if (-not (Test-Path -LiteralPath $path)) {
+            continue
+        }
+
+        foreach ($file in (Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue)) {
+            if (-not (Test-WingetDownloadActiveFile -File $file -PrimaryDirectory $PrimaryDirectory -StartedUtc $StartedUtc)) {
+                continue
+            }
+
+            if ($file.Length -gt $largestActive) {
+                $largestActive = $file.Length
+            }
+        }
+    }
+
+    return $largestActive
+}
+
+function Format-WingetDownloadByteStatus {
+    param([long]$Bytes)
+
+    if ($Bytes -ge 1GB) {
+        return ('{0:N2} GB' -f ($Bytes / 1GB))
+    }
+    if ($Bytes -ge 1MB) {
+        return ('{0:N1} MB' -f ($Bytes / 1MB))
+    }
+    if ($Bytes -ge 1KB) {
+        return ('{0:N0} KB' -f ($Bytes / 1KB))
+    }
+    return "$Bytes bytes"
+}
+
+function Write-WingetDownloadProgressFromLine {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Activity,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Line,
+
+        [ref]$LastPercent,
+        [ref]$LastStatus
+    )
+
+    $trimmed = $Line.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        return $false
+    }
+
+    if ($trimmed -match '^\s*[\-\\/|]\s*$') {
+        return $true
+    }
+
+    if ($trimmed -match '(?i)(\d{1,3})\s*%') {
+        $pct = [Math]::Min(100, [int]$Matches[1])
+        if ($pct -ne $LastPercent.Value) {
+            $LastPercent.Value = $pct
+            $LastStatus.Value = $trimmed
+            Write-Progress -Activity $Activity -Status $trimmed -PercentComplete $pct
+        }
+        return $true
+    }
+
+    if ($trimmed -match '(?i)(\d+(?:\.\d+)?)\s*(KB|MB|GB)\s*/\s*(\d+(?:\.\d+)?)\s*(KB|MB|GB)') {
+        $LastStatus.Value = $trimmed
+        return $true
+    }
+
+    return $false
+}
+
+function Write-WingetDownloadByteProgressLine {
+    param(
+        [Parameter(Mandatory = $true)]
+        [long]$BytesDownloaded,
+
+        [Parameter(Mandatory = $false)]
+        [double]$BytesPerSecond = 0,
+
+        [Parameter(Mandatory = $true)]
+        [int]$AnimationTick,
+
+        [Parameter(Mandatory = $false)]
+        [int]$BarWidth = 28,
+
+        [Parameter(Mandatory = $false)]
+        [double]$WaitingSeconds = 0
+    )
+
+    $sizeLabel = Format-WingetDownloadByteStatus -Bytes $BytesDownloaded
+    $speedLabel = if ($BytesPerSecond -gt 0) {
+        "$([math]::Round($BytesPerSecond / 1MB, 2)) MB/s"
+    }
+    else {
+        '-'
+    }
+
+    if ($BytesDownloaded -le 0) {
+        $spin = @('|', '/', '-', '\')[$AnimationTick % 4]
+        $waitLabel = if ($PSBoundParameters.ContainsKey('WaitingSeconds') -and $WaitingSeconds -ge 5) {
+            "Waiting for download bytes ({0}s)…" -f [int]$WaitingSeconds
+        }
+        else {
+            'Waiting for download bytes…'
+        }
+        Write-Host ("`r  {0} {1}  " -f $spin, $waitLabel) -NoNewline -ForegroundColor DarkCyan
+        return
+    }
+
+    $head = ($AnimationTick % ($BarWidth - 2)) + 1
+    $left = [Math]::Max(0, $head - 1)
+    $right = [Math]::Max(0, $BarWidth - $head - 1)
+    $bar = ('#' * $left) + '>' + ('-' * $right)
+    Write-Host ("`r  [{0}] {1} ({2})  " -f $bar, $sizeLabel, $speedLabel) -NoNewline -ForegroundColor Cyan
+}
+
+function Invoke-WingetDownloadWithProgress {
+    <#
+    .SYNOPSIS
+    Runs winget with live progress (percent from winget output or bytes written to watchDirectory).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Activity,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$WingetArguments,
+
+        [Parameter(Mandatory = $false)]
+        [string]$WatchDirectory,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageId
+    )
+
+    $wingetExe = (Get-Command winget -ErrorAction Stop).Source
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $stdoutLog = Join-Path $env:TEMP "powershell-console-winget-download-$stamp.log"
+    $stderrLog = Join-Path $env:TEMP "powershell-console-winget-download-$stamp.err.log"
+    foreach ($logPath in @($stdoutLog, $stderrLog)) {
+        if (Test-Path -LiteralPath $logPath) {
+            Remove-Item -LiteralPath $logPath -Force
+        }
+    }
+
+    $watchPaths = @()
+    if ($WatchDirectory) {
+        $watchPaths = Get-WingetDownloadWatchPaths -PrimaryDirectory $WatchDirectory -PackageId $PackageId
+    }
+
+    $downloadStartedUtc = [datetime]::UtcNow
+
+    $proc = Start-Process -FilePath $wingetExe -ArgumentList $WingetArguments -PassThru -Wait:$false `
+        -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+
+    $lastPercent = -1
+    $lastStatus = ''
+    $animationTick = 0
+    $stdoutOffset = 0L
+    $stderrOffset = 0L
+    $infoLines = [System.Collections.Generic.List[string]]::new()
+    $lastByteSample = 0L
+    $lastByteSampleTime = [datetime]::UtcNow
+    $useConsoleByteMeter = ($watchPaths.Count -gt 0)
+    if ($useConsoleByteMeter) {
+        Write-Host "  → Watching WinGet cache and staging folder for growing download files" -ForegroundColor DarkGray
+    }
+
+    function Read-NewLogLines {
+        param(
+            [string]$Path,
+            [ref]$Offset
+        )
+
+        if (-not (Test-Path -LiteralPath $Path)) {
+            return @()
+        }
+
+        $lines = @()
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $stream.Position = $Offset.Value
+            $reader = New-Object System.IO.StreamReader($stream)
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $lines += $line
+            }
+            $Offset.Value = $stream.Position
+            $reader.Dispose()
+        }
+        finally {
+            $stream.Dispose()
+        }
+        return $lines
+    }
+
+    try {
+        while (-not $proc.HasExited) {
+            foreach ($line in (Read-NewLogLines -Path $stdoutLog -Offset ([ref]$stdoutOffset))) {
+                if (-not (Write-WingetDownloadProgressFromLine -Activity $Activity -Line $line -LastPercent ([ref]$lastPercent) -LastStatus ([ref]$lastStatus))) {
+                    if ($line.Trim().Length -gt 0) {
+                        [void]$infoLines.Add($line.Trim())
+                    }
+                }
+            }
+            foreach ($line in (Read-NewLogLines -Path $stderrLog -Offset ([ref]$stderrOffset))) {
+                if (-not (Write-WingetDownloadProgressFromLine -Activity $Activity -Line $line -LastPercent ([ref]$lastPercent) -LastStatus ([ref]$lastStatus))) {
+                    if ($line.Trim().Length -gt 0) {
+                        [void]$infoLines.Add($line.Trim())
+                    }
+                }
+            }
+
+            if ($lastPercent -lt 0 -and $useConsoleByteMeter) {
+                $nowUtc = [datetime]::UtcNow
+                $bytes = Get-WingetDownloadProgressBytes -WatchPaths $watchPaths `
+                    -PrimaryDirectory $WatchDirectory -StartedUtc $downloadStartedUtc
+                $elapsedSec = ($nowUtc - $lastByteSampleTime).TotalSeconds
+                $bytesPerSec = 0.0
+                if ($elapsedSec -ge 0.25) {
+                    $bytesPerSec = ($bytes - $lastByteSample) / $elapsedSec
+                    $lastByteSample = $bytes
+                    $lastByteSampleTime = $nowUtc
+                }
+
+                $waitingSeconds = ([datetime]::UtcNow - $downloadStartedUtc).TotalSeconds
+                Write-WingetDownloadByteProgressLine -BytesDownloaded $bytes `
+                    -BytesPerSecond $bytesPerSec -AnimationTick $animationTick `
+                    -WaitingSeconds $waitingSeconds
+                $animationTick++
+            }
+
+            Start-Sleep -Milliseconds 200
+        }
+
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+
+        foreach ($line in (Read-NewLogLines -Path $stdoutLog -Offset ([ref]$stdoutOffset))) {
+            if (-not (Write-WingetDownloadProgressFromLine -Activity $Activity -Line $line -LastPercent ([ref]$lastPercent) -LastStatus ([ref]$lastStatus))) {
+                if ($line.Trim().Length -gt 0) {
+                    [void]$infoLines.Add($line.Trim())
+                }
+            }
+        }
+        foreach ($line in (Read-NewLogLines -Path $stderrLog -Offset ([ref]$stderrOffset))) {
+            if (-not (Write-WingetDownloadProgressFromLine -Activity $Activity -Line $line -LastPercent ([ref]$lastPercent) -LastStatus ([ref]$lastStatus))) {
+                if ($line.Trim().Length -gt 0) {
+                    [void]$infoLines.Add($line.Trim())
+                }
+            }
+        }
+
+        if ($infoLines.Count -gt 0) {
+            foreach ($infoLine in $infoLines) {
+                Write-Host "  $infoLine" -ForegroundColor DarkGray
+            }
+        }
+
+        return [PSCustomObject]@{
+            ExitCode   = $exitCode
+            StdOutLog  = $stdoutLog
+            StdErrLog  = $stderrLog
+        }
+    }
+    finally {
+        if ($lastPercent -ge 0) {
+            Write-Progress -Activity $Activity -Completed -Status 'Done'
+        }
+        if ($useConsoleByteMeter) {
+            Write-Host ''
+        }
+    }
+}
+
+function Remove-WingetStagingLooseInstallers {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DownloadDirectory
+    )
+
+    if (-not (Test-Path -LiteralPath $DownloadDirectory)) {
+        return
+    }
+
+    foreach ($file in (Get-ChildItem -LiteralPath $DownloadDirectory -File -ErrorAction SilentlyContinue)) {
+        if ($file.Extension.Equals('.zip', [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
+        if ($file.Extension -in @('.exe', '.msi')) {
+            Write-Host "  → Removing winget dependency artifact from staging folder: $($file.Name)" -ForegroundColor DarkGray
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Select-WingetStagingInstallerFile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.FileInfo[]]$Candidates,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$DisplayName
+    )
+
+    if (-not $Candidates -or $Candidates.Count -eq 0) {
+        return $null
+    }
+
+    $nameHints = @()
+    if ($DisplayName) {
+        $nameHints += $DisplayName
+        foreach ($token in ($DisplayName -split '\s+')) {
+            if ($token.Length -ge 4) {
+                $nameHints += $token
+            }
+        }
+    }
+    if ($PackageId) {
+        $nameHints += $PackageId
+        foreach ($token in ($PackageId -split '\.')) {
+            if ($token.Length -ge 4) {
+                $nameHints += $token
+            }
+        }
+    }
+
+    $scored = foreach ($file in $Candidates) {
+        $score = 0
+        if ($file.Extension.Equals('.msi', [StringComparison]::OrdinalIgnoreCase)) {
+            $score += 20
+        }
+
+        $leaf = $file.Name
+        foreach ($hint in $nameHints) {
+            if ($leaf -like "*$hint*") {
+                $score += 15
+            }
+        }
+
+        if ($leaf -match '(?i)(\.NET|DotNet|Desktop Runtime|WindowsDesktop|burn_en-US|vcredist|VCRUN)') {
+            $score -= 100
+        }
+
+        [PSCustomObject]@{ File = $file; Score = $score; SortTime = $file.LastWriteTimeUtc }
+    }
+
+    $best = @($scored | Sort-Object -Property Score, SortTime -Descending | Select-Object -First 1)
+    if ($best.Count -eq 0 -or $best[0].Score -lt 0) {
+        return $null
+    }
+
+    return $best[0].File
+}
+
+function Get-WingetStagingInstallerPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DownloadDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$InstallerExtensions,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$DisplayName
+    )
+
+    if (-not (Test-Path -LiteralPath $DownloadDirectory)) {
+        return $null
+    }
+
+    $extSet = @{}
+    foreach ($ext in $InstallerExtensions) {
+        $normalized = $ext.Trim().ToLowerInvariant()
+        if (-not $normalized.StartsWith('.')) {
+            $normalized = ".$normalized"
+        }
+        $extSet[$normalized] = $true
+    }
+
+    $candidates = @(Get-ChildItem -LiteralPath $DownloadDirectory -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $extSet.ContainsKey($_.Extension.ToLowerInvariant()) })
+
+    $selected = Select-WingetStagingInstallerFile -Candidates $candidates -PackageId $PackageId -DisplayName $DisplayName
+    if (-not $selected) {
+        return $null
+    }
+
+    return $selected.FullName
+}
+
+function Expand-WingetStagingDownloadArchives {
+    <#
+    .SYNOPSIS
+    Extracts winget-downloaded .zip archives when the payload is an MSI/EXE inside the archive.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DownloadDirectory,
+
+        [Parameter(Mandatory = $false)]
+        [datetime]$SinceUtc
+    )
+
+    $zipFiles = @(Get-ChildItem -LiteralPath $DownloadDirectory -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension.Equals('.zip', [StringComparison]::OrdinalIgnoreCase) } |
+            Sort-Object LastWriteTime -Descending)
+
+    if ($zipFiles.Count -eq 0) {
+        return $false
+    }
+
+    $expandedAny = $false
+    foreach ($zipFile in $zipFiles) {
+        if ($SinceUtc -and $zipFile.LastWriteTimeUtc -lt $SinceUtc -and $zipFile.CreationTimeUtc -lt $SinceUtc) {
+            continue
+        }
+
+        $extractRoot = Join-Path $DownloadDirectory '_extracted'
+        $extractDest = Join-Path $extractRoot $zipFile.BaseName
+        if (-not (Test-Path -LiteralPath $extractRoot)) {
+            New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
+        }
+
+        Write-Host "  → Extracting $($zipFile.Name) ..." -ForegroundColor Gray
+        if (Test-Path -LiteralPath $extractDest) {
+            Remove-Item -LiteralPath $extractDest -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        New-Item -ItemType Directory -Path $extractDest -Force | Out-Null
+        Expand-Archive -LiteralPath $zipFile.FullName -DestinationPath $extractDest -Force
+        Write-Host "  → Extracted to: $extractDest" -ForegroundColor DarkGray
+        $expandedAny = $true
+    }
+
+    return $expandedAny
+}
+
+function Resolve-WingetStagingInstallerPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DownloadDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$InstallerExtensions,
+
+        [Parameter(Mandatory = $false)]
+        [datetime]$DownloadStartedUtc,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$DisplayName
+    )
+
+    $null = Expand-WingetStagingDownloadArchives -DownloadDirectory $DownloadDirectory -SinceUtc $DownloadStartedUtc
+
+    $extractedRoot = Join-Path $DownloadDirectory '_extracted'
+    if (-not (Test-Path -LiteralPath $extractedRoot)) {
+        return $null
+    }
+
+    return Get-WingetStagingInstallerPath -DownloadDirectory $extractedRoot `
+        -InstallerExtensions $InstallerExtensions -PackageId $PackageId -DisplayName $DisplayName
+}
+
+function Format-MsiExecQuotedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return '"' + ($Path.Replace('"', '\"')) + '"'
+}
+
+function Get-WingetStagingMsiExecArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InstallerPath,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$InstallArguments,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$SilentInstall = $true
+    )
+
+    $args = [System.Collections.Generic.List[string]]::new()
+    $argText = ($InstallArguments -join ' ')
+
+    if ($SilentInstall -and ($argText -notmatch '(?i)(/q[nbrf]\b|/quiet\b|/passive\b)')) {
+        # Bluebeam Revu deployment guide: /qn unattended silent MSI (msiexec)
+        [void]$args.Add('/qn')
+    }
+
+    if ($SilentInstall -and ($argText -notmatch '(?i)\bREBOOT=')) {
+        [void]$args.Add('REBOOT=ReallySuppress')
+    }
+
+    if ($InstallArguments) {
+        foreach ($entry in $InstallArguments) {
+            if (-not [string]::IsNullOrWhiteSpace($entry)) {
+                [void]$args.Add([string]$entry)
+            }
+        }
+    }
+
+    return $args.ToArray()
+}
+
+function Invoke-WingetStagingInstaller {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InstallerPath,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$InstallArguments,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$SilentInstall = $true
+    )
+
+    if (-not (Test-Path -LiteralPath $InstallerPath)) {
+        throw "Installer not found: $InstallerPath"
+    }
+
+    $extension = [System.IO.Path]::GetExtension($InstallerPath).ToLowerInvariant()
+    if ($extension -eq '.msi') {
+        $silentInstall = $true
+        if ($PSBoundParameters.ContainsKey('SilentInstall')) {
+            $silentInstall = [bool]$SilentInstall
+        }
+
+        $msiArgs = Get-WingetStagingMsiExecArguments -InstallerPath $InstallerPath `
+            -InstallArguments $InstallArguments -SilentInstall $silentInstall
+
+        # Start-Process splits array ArgumentList on spaces; quote the MSI path in one argument string.
+        $msiArgString = '/i ' + (Format-MsiExecQuotedPath -Path $InstallerPath)
+        if ($msiArgs.Count -gt 0) {
+            $msiArgString += ' ' + ($msiArgs -join ' ')
+        }
+
+        Write-Host "  → msiexec $msiArgString" -ForegroundColor DarkGray
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgString -Wait -PassThru
+        return $proc.ExitCode
+    }
+
+    if ($InstallArguments -and $InstallArguments.Count -gt 0) {
+        $proc = Start-Process -FilePath $InstallerPath -ArgumentList $InstallArguments -Wait -PassThru
+        return $proc.ExitCode
+    }
+
+    $proc = Start-Process -FilePath $InstallerPath -Wait -PassThru
+    return $proc.ExitCode
+}
+
+function Invoke-WingetStagingPackageUpgrade {
+    <#
+    .SYNOPSIS
+    Downloads a winget package to a configured directory and runs the local installer.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$TargetVersion
+    )
+
+    $staging = Get-WingetStagingUpgradeForPackage -PackageId $PackageId
+    if (-not $staging) {
+        throw "No wingetStagingUpgrades entry for package '$PackageId'."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($staging.DownloadDirectory)) {
+        throw "wingetStagingUpgrades entry for '$PackageId' is missing downloadDirectory."
+    }
+
+    $downloadDirectory = $staging.DownloadDirectory
+    if (-not (Test-Path -LiteralPath $downloadDirectory)) {
+        New-Item -ItemType Directory -Path $downloadDirectory -Force | Out-Null
+    }
+
+    $versionLabel = if ([string]::IsNullOrWhiteSpace($TargetVersion)) { 'latest' } else { $TargetVersion }
+    Write-Host "  → Staged winget upgrade for $($staging.DisplayName)" -ForegroundColor Gray
+    Write-Host "  → Downloading via winget to: $downloadDirectory (version: $versionLabel)" -ForegroundColor Gray
+
+    $downloadStartedUtc = [datetime]::UtcNow
+    $downloadArgs = @(
+        'download', '--id', $PackageId,
+        '--download-directory', $downloadDirectory,
+        '--skip-dependencies',
+        '--accept-package-agreements', '--accept-source-agreements'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TargetVersion)) {
+        $downloadArgs += @('--version', $TargetVersion)
+    }
+
+    $downloadResult = Invoke-WingetDownloadWithProgress `
+        -Activity "Downloading $($staging.DisplayName)" `
+        -WingetArguments $downloadArgs `
+        -WatchDirectory $downloadDirectory `
+        -PackageId $PackageId
+
+    if ($downloadResult.ExitCode -ne 0) {
+        Write-Host "  ❌ winget download failed (exit $($downloadResult.ExitCode))" -ForegroundColor Red
+        if (Test-Path -LiteralPath $downloadResult.StdOutLog) {
+            Write-Host "  Log: $($downloadResult.StdOutLog)" -ForegroundColor DarkGray
+        }
+        return [int]$downloadResult.ExitCode
+    }
+
+    Remove-WingetStagingLooseInstallers -DownloadDirectory $downloadDirectory
+
+    $installerPath = Resolve-WingetStagingInstallerPath -DownloadDirectory $downloadDirectory `
+        -InstallerExtensions $staging.InstallerExtensions -DownloadStartedUtc $downloadStartedUtc `
+        -PackageId $PackageId -DisplayName $staging.DisplayName
+    if (-not $installerPath) {
+        Write-Host "  ❌ No installer found under $downloadDirectory (extensions: $($staging.InstallerExtensions -join ', '); .zip archives are extracted automatically)" -ForegroundColor Red
+        return 1
+    }
+
+    Write-Host "  → Running installer: $installerPath" -ForegroundColor Gray
+    if ($staging.InstallArguments.Count -gt 0) {
+        Write-Host "  → Install arguments: $($staging.InstallArguments -join ' ')" -ForegroundColor DarkGray
+    }
+
+    $unelevatedIds = Get-WingetUnelevatedUpgradeIds
+    $useUnelevated = $staging.RunUnelevated -or ($unelevatedIds -contains $PackageId)
+    if ($useUnelevated -and (Test-IsElevatedAdmin)) {
+        Write-Host "  ⚠️  Staged install from elevated console may still trigger security agents; configure runUnelevated only when tested." -ForegroundColor Yellow
+    }
+
+    $installExit = Invoke-WingetStagingInstaller -InstallerPath $installerPath `
+        -InstallArguments $staging.InstallArguments -SilentInstall $staging.SilentInstall
+    if ($installExit -ne 0) {
+        Write-Host "  ❌ Installer exited with code $installExit" -ForegroundColor Red
+        return [int]$installExit
+    }
+
+    if ($staging.DeleteDownloadAfterSuccess) {
+        try {
+            Remove-Item -LiteralPath $installerPath -Force -ErrorAction Stop
+            Write-Host "  → Removed installer after successful install" -ForegroundColor DarkGray
+        }
+        catch {
+            Write-Host "  ⚠️  Install succeeded but could not remove installer: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+    return 0
+}
+
 function Invoke-WingetUpgradeViaLimitedScheduledTask {
     param(
         [string]$TaskName,
@@ -704,8 +1539,15 @@ function Invoke-WingetPackageUpgrade {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$PackageId
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$TargetVersion
     )
+
+    if (Get-WingetStagingUpgradeForPackage -PackageId $PackageId) {
+        return Invoke-WingetStagingPackageUpgrade -PackageId $PackageId -TargetVersion $TargetVersion
+    }
 
     $wingetArgs = @(
         'upgrade', '--id', $PackageId,
@@ -2142,13 +2984,18 @@ function Select-PackagesToUpdate {
                         $newVer -notmatch '^(Available|Source|-+)$' -and
                         $newVer -ne $currentVer) {
 
+                        $displaySuffix = ''
+                        if (Get-WingetStagingUpgradeForPackage -PackageId $id) {
+                            $displaySuffix = ' [staged install]'
+                        }
+
                         $availableUpdates += @{
                             Manager = "winget"
                             Name = $id
                             DisplayName = $name
                             CurrentVersion = $currentVer
                             NewVersion = $newVer
-                            DisplayText = "[$name] winget: $currentVer -> $newVer"
+                            DisplayText = "[$name] winget: $currentVer -> $newVer$displaySuffix"
                         }
                     }
                 }
@@ -2212,7 +3059,7 @@ function Select-PackagesToUpdate {
                     }
                 }
             } elseif ($pkg.Manager -eq "winget") {
-                $wingetExit = Invoke-WingetPackageUpgrade -PackageId $pkg.Name
+                $wingetExit = Invoke-WingetPackageUpgrade -PackageId $pkg.Name -TargetVersion $pkg.NewVersion
                 if ($wingetExit -is [array]) {
                     $wingetExit = ($wingetExit | Select-Object -Last 1)
                 }
