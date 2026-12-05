@@ -20,6 +20,71 @@ All notable changes to this project have been documented during development.
 
 ## Version History
 
+### v1.24.9 (2026-12-05)
+
+**Bug Fixes:**
+- **Staged winget upgrades** — Use `winget download --skip-dependencies` so .NET bootstrap
+  EXEs are not pulled into the staging folder. Loose dependency `.exe`/`.msi` in the
+  staging root are removed; installers are chosen only under `_extracted\` with scoring
+  that prefers the package MSI (Bluebeam Revu) over runtime installers.
+
+### v1.24.8 (2026-12-05)
+
+**Enhancements:**
+- **Staged download progress** — Winget streams large packages under `%TEMP%\\WinGet`
+  (and related temp profiles) before copying to the staging folder. The byte meter now
+  watches those caches plus staging, tracking the largest file touched since the
+  download started (live GB + MB/s instead of “waiting” until completion).
+
+### v1.24.7 (2026-12-05)
+
+**Enhancements:**
+- **Staged MSI installs** — `silentInstall` (default `true` on staging entries) adds `/qn` and
+  `REBOOT=ReallySuppress` when `installArguments` has no `/q*` switch (Bluebeam Revu 21 silent
+  deploy per vendor guide). Set `"silentInstall": false` or use `"/qb"` for a progress-bar UI.
+
+### v1.24.6 (2026-12-05)
+
+**Bug Fixes:**
+- **Staged MSI install** — Quote paths for `msiexec /i` (fixes exit **1639** / help dialog when
+  the MSI lives under folders with spaces, e.g. Bluebeam Revu extract paths).
+- **Download byte meter** — Watch only the staging folder and WinGet Downloads (not all of `%TEMP%`).
+
+### v1.24.5 (2026-12-05)
+
+**Enhancements:**
+- **Staged download progress** — Replaced indeterminate `Write-Progress` (full bar + spinner)
+  with a console byte meter: polls baseline deltas under the staging folder, `%TEMP%`, and
+  `%LOCALAPPDATA%\Microsoft\WinGet\Downloads`, showing transferred size and MB/s.
+
+### v1.24.4 (2026-12-05)
+
+**Bug Fixes:**
+- **Staged winget upgrades** — Bluebeam (and similar) download a `.zip` containing the
+  MSI; staging now auto-extracts zip archives under `_extracted\` before locating
+  `.exe` / `.msi` installers.
+
+### v1.24.3 (2026-12-05)
+
+**Enhancements:**
+- **Staged winget downloads** show live progress (`Write-Progress`): parses winget
+  percent lines when present, otherwise polls the staging folder for bytes downloaded
+  with a spinner until the installer appears.
+
+### v1.24.2 (2026-12-05)
+
+**New Features:**
+- **Package Manager: winget staging upgrades** — `packageManager.wingetStagingUpgrades`
+  downloads installers via `winget download` to a configured directory (for example
+  `C:\AppInstall\packages\…`) and runs the local installer instead of `winget upgrade`
+  when corporate security agents block normal updates (Bluebeam Revu 21 example in
+  `config.example.json`). Manage Updates shows `[staged install]` and passes target
+  version to `winget download`.
+
+**Config Changes:**
+- Added `packageManager.wingetStagingUpgrades` (array of per-id staging rules).
+- `configVersion` → `config.25`.
+
 ### v1.24.1 (2026-11-20)
 
 **Config Changes Required** (`config.23` → `config.24`):
