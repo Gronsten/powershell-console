@@ -7069,7 +7069,9 @@ function Start-ExecAdminCapture {
         [switch]$ContinueOnError,
         [switch]$InvokeClaude,
         [switch]$ClaudeTeams,
-        [switch]$ClaudeTranscripts
+        [switch]$ClaudeTranscripts,
+        [switch]$LoopTeamsCapture,
+        [switch]$LoopTranscriptCapture
     )
 
     $repo = Get-ExecAdminRepoRoot
@@ -7097,6 +7099,8 @@ function Start-ExecAdminCapture {
     if ($InvokeClaude) { $argList += '-InvokeClaude' }
     if ($ClaudeTeams) { $argList += '-ClaudeTeams' }
     if ($ClaudeTranscripts) { $argList += '-ClaudeTranscripts' }
+    if ($LoopTeamsCapture) { $argList += '-LoopTeamsCapture' }
+    if ($LoopTranscriptCapture) { $argList += '-LoopTranscriptCapture' }
 
     Write-Host 'exec-admin — terminal capture (see repo Invoke-ExecAdminDailyCapture.ps1)' -ForegroundColor Cyan
     Write-Host "Running: pwsh $($argList -join ' ')" -ForegroundColor DarkGray
@@ -7206,7 +7210,7 @@ function Show-ExecAdminMoreMenu {
 function Show-ExecAdminMenu {
     $defaultMenu = @(
         (New-MenuAction 'Run full daily pipeline (capture + Claude)' {
-            Start-ExecAdminCapture -InvokeClaude
+            Start-ExecAdminCapture -InvokeClaude -LoopTeamsCapture -LoopTranscriptCapture
         }),
         (New-MenuAction 'Import manual transcripts' {
             Start-ExecAdminImportManualPastes
