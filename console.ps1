@@ -7020,7 +7020,7 @@ function Start-ExecAdminImportManualPastes {
 }
 
 function Start-ExecAdminListManualPaste {
-    Invoke-ExecAdminPwshScript -RelativeScriptPath 'scripts\List-TranscriptManualPasteNeeded.ps1' -Description 'List manual transcript follow-ups'
+    Invoke-ExecAdminPwshScript -RelativeScriptPath 'scripts\List-TranscriptManualPasteNeeded.ps1' -ScriptArguments @('-Interactive') -Description 'List manual transcript follow-ups (interactive dismiss)'
 }
 
 function Start-ExecAdminOpenPasteFolder {
