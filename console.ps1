@@ -7,7 +7,7 @@ param(
 )
 
 # Version constant
-$script:ConsoleVersion = "1.24.9"
+$script:ConsoleVersion = "1.24.10"
 
 # Detect environment based on script path
 $scriptPath = $PSScriptRoot
@@ -2521,6 +2521,69 @@ function Write-PipUpgradeResult {
     }
 }
 
+function Get-ScoopInstalledVersion {
+    <#
+    .SYNOPSIS
+        Returns the version Scoop actually has linked as 'current' for a package.
+    .DESCRIPTION
+        Reads the installed manifest under <app>\current via 'scoop prefix'. Returns
+        $null when the 'current' junction or its manifest is missing (e.g. after a
+        failed update that uninstalled the old version but never finished installing
+        the new one).
+    #>
+    param([Parameter(Mandatory)][string]$PackageName)
+
+    try {
+        $prefix = (scoop prefix $PackageName 6>$null 2>$null | Select-Object -Last 1)
+        if ([string]::IsNullOrWhiteSpace($prefix)) { return $null }
+        # Newer Scoop writes scoop-manifest.json; older releases used manifest.json
+        $manifestPath = @('scoop-manifest.json', 'manifest.json') |
+            ForEach-Object { Join-Path $prefix.Trim() $_ } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+        if (-not $manifestPath) { return $null }
+        return (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).version
+    }
+    catch {
+        return $null
+    }
+}
+
+function Invoke-ScoopPackageUpdate {
+    <#
+    .SYNOPSIS
+        Runs 'scoop update <name>' and reports the real outcome.
+    .DESCRIPTION
+        Scoop's exit code is not reliable: some failures (e.g. "isn't installed")
+        exit 0, so success is only reported when the exit code is 0 AND the version
+        linked as 'current' matches the expected new version afterwards.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$PackageName,
+        [string]$ExpectedVersion
+    )
+
+    $global:LASTEXITCODE = 0
+    scoop update $PackageName
+    $exitCode = $LASTEXITCODE
+
+    $installedVersion = Get-ScoopInstalledVersion -PackageName $PackageName
+
+    if ($null -eq $installedVersion) {
+        Write-Host "  ❌ $PackageName update failed: package is no longer installed correctly" -ForegroundColor Red
+        Write-Host "      Try 'scoop reset $PackageName' to relink the previous version." -ForegroundColor DarkYellow
+    }
+    elseif ($exitCode -ne 0) {
+        Write-Host "  ❌ $PackageName update failed (exit $exitCode); installed version is $installedVersion" -ForegroundColor Red
+    }
+    elseif ($ExpectedVersion -and $installedVersion -ne $ExpectedVersion) {
+        Write-Host "  ❌ $PackageName update failed: still at $installedVersion (expected $ExpectedVersion)" -ForegroundColor Red
+    }
+    else {
+        Write-Host "  ✅ $PackageName updated successfully ($installedVersion)" -ForegroundColor Green
+    }
+}
+
 function Get-PipUpgradeBlockReason {
     param(
         [string]$PackageName,
@@ -3045,8 +3108,7 @@ function Select-PackagesToUpdate {
 
         try {
             if ($pkg.Manager -eq "Scoop") {
-                scoop update $pkg.Name
-                Write-Host "  ✅ $($pkg.Name) updated successfully" -ForegroundColor Green
+                Invoke-ScoopPackageUpdate -PackageName $pkg.Name -ExpectedVersion $pkg.NewVersion
             } elseif ($pkg.Manager -eq "npm") {
                 if ($pkg.Unselectable) {
                     Write-Host "  ⚠️  Skipped $($pkg.Name): $($pkg.BlockReason)" -ForegroundColor Yellow

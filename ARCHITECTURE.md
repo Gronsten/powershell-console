@@ -699,6 +699,8 @@ if ($script:Config.paths.PSObject.Properties.Name -contains "vpnOutputPath" -and
 | `Update-Check` | Check all package managers for updates | Returns combined update list |
 | `Update-All` | Update all packages across all managers | Calls individual update functions |
 | `Update-Scoop` | Update Scoop packages | Executes `scoop update *` |
+| `Invoke-ScoopPackageUpdate` | Update one Scoop package from Manage Updates | Verifies exit code and installed version; reports ❌ on silent failures (v1.24.10) |
+| `Get-ScoopInstalledVersion` | Version linked as `current` | Reads `scoop-manifest.json` / `manifest.json`; `$null` if unlinked |
 | `Update-npm` | Update npm global packages | Parses `npm outdated -g --json` |
 | `Update-Winget` | Update winget packages | Parses `winget upgrade` output |
 | `Update-Pip` | Update pip packages | Uses `pip list --outdated --format=json` |
