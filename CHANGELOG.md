@@ -20,6 +20,16 @@ All notable changes to this project have been documented during development.
 
 ## Version History
 
+### v1.24.10 (2026-12-16)
+
+**Bug Fixes:**
+- **Scoop update false success** — Manage Updates printed "✅ updated successfully" for
+  every Scoop package regardless of outcome (e.g. mp3tag 3.37.1 failing extraction and
+  leaving the app without a `current` link). New `Invoke-ScoopPackageUpdate` checks the
+  exit code **and** reads the version linked as `current` afterwards (via `scoop prefix`
+  and `scoop-manifest.json` / `manifest.json`), because Scoop exits 0 on some failures.
+  Failures now print ❌ with the reason, and suggest `scoop reset <app>` when the
+  package is left unlinked.
 ### v1.24.9 (2026-12-05)
 
 **Bug Fixes:**
