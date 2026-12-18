@@ -20,6 +20,11 @@ All notable changes to this project have been documented during development.
 
 ## Version History
 
+### v1.24.11 (2026-12-18)
+
+**Bug Fixes:**
+- **Robocopy ERROR 123 filename recovery** — Google Drive rejects paths that contain an unpaired UTF-16 surrogate (seen in an exec-admin raw email export). Robocopy logs those names with `?`, so the logged path is not a real filesystem path. The mirror retry matches that skeleton back to the NTFS file, copies it with lone surrogates stripped (emoji kept), and falls back to an ASCII leaf plus a short hash of the original name. Recovered files are subtracted from the failure count, so a successful recovery exits 0.
+- **Console backup menu exit codes** — `Invoke-BackupScript` now honors exit 0 (success), 2 (finished with problems), and any other code (failure) instead of always printing a green success message.
 ### v1.24.10 (2026-12-16)
 
 **Bug Fixes:**

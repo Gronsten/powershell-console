@@ -191,6 +191,309 @@ function Get-BackupItems {
 # ---------------------------------------------------------------------------
 # Mirror (robocopy)
 # ---------------------------------------------------------------------------
+# Cloud sync roots (Google Drive, etc.) reject paths with unpaired UTF-16 surrogates;
+# robocopy reports ERROR 123. Its captured stdout also replaces each non-ASCII
+# UTF-16 code unit with "?", so the logged path is not a real filesystem path.
+# Locate the source by that skeleton, then copy under a Drive-safe leaf name.
+function Get-SafeBackupFileLeafName {
+    param([string]$LeafName)
+
+    if ([string]::IsNullOrEmpty($LeafName)) { return '' }
+    $chars = $LeafName.ToCharArray()
+    $sb = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $chars.Length; $i++) {
+        $c = $chars[$i]
+        if ([char]::IsHighSurrogate($c)) {
+            if ($i + 1 -lt $chars.Length -and [char]::IsLowSurrogate($chars[$i + 1])) {
+                [void]$sb.Append($c)
+                [void]$sb.Append($chars[$i + 1])
+                $i++
+            }
+        } elseif (-not [char]::IsLowSurrogate($c)) {
+            [void]$sb.Append($c)
+        }
+    }
+    return $sb.ToString()
+}
+
+function Test-BackupLeafUnpairedSurrogate {
+    param([string]$LeafName)
+
+    if ([string]::IsNullOrEmpty($LeafName)) { return $false }
+    $chars = $LeafName.ToCharArray()
+    for ($i = 0; $i -lt $chars.Length; $i++) {
+        $c = $chars[$i]
+        if ([char]::IsHighSurrogate($c)) {
+            if ($i + 1 -ge $chars.Length -or -not [char]::IsLowSurrogate($chars[$i + 1])) { return $true }
+            $i++
+        } elseif ([char]::IsLowSurrogate($c)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Map both "?" and non-ASCII code units to the same placeholder so a robocopy
+# line can be matched back to the NTFS name it came from.
+function Get-BackupPathSkeleton {
+    param([string]$Path)
+
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    $sb = [System.Text.StringBuilder]::new($Path.Length)
+    foreach ($c in $Path.ToCharArray()) {
+        $n = [int]$c
+        if ($n -eq 0x3F -or $n -ge 128) {
+            [void]$sb.Append([char]0)
+        } else {
+            [void]$sb.Append($c)
+        }
+    }
+    return $sb.ToString()
+}
+
+# Keep valid emoji in the log; escape lone surrogates so the log stays valid UTF-8.
+function Format-BackupPathForLog {
+    param([string]$Path)
+
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    $chars = $Path.ToCharArray()
+    $sb = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $chars.Length; $i++) {
+        $c = $chars[$i]
+        if ([char]::IsHighSurrogate($c)) {
+            if ($i + 1 -lt $chars.Length -and [char]::IsLowSurrogate($chars[$i + 1])) {
+                [void]$sb.Append($c)
+                [void]$sb.Append($chars[$i + 1])
+                $i++
+            } else {
+                [void]$sb.Append(('\u{0:X4}' -f [int]$c))
+            }
+        } elseif ([char]::IsLowSurrogate($c)) {
+            [void]$sb.Append(('\u{0:X4}' -f [int]$c))
+        } else {
+            [void]$sb.Append($c)
+        }
+    }
+    return $sb.ToString()
+}
+
+# Last resort when the surrogate-stripped name is still rejected: ASCII only,
+# plus a short hash of the original leaf so different Unicode names stay unique.
+function Get-AsciiSlugBackupLeafName {
+    param([string]$LeafName)
+
+    $ext = [System.IO.Path]::GetExtension($LeafName)
+    if ($ext -notmatch '^\.[A-Za-z0-9]{1,12}$') { $ext = '' }
+    $base = if ($ext) { $LeafName.Substring(0, $LeafName.Length - $ext.Length) } else { $LeafName }
+
+    $sb = [System.Text.StringBuilder]::new()
+    $prevUnderscore = $false
+    foreach ($c in $base.ToCharArray()) {
+        $n = [int]$c
+        $legal = ($n -ge 32 -and $n -lt 127 -and $c -notin @('<', '>', ':', '"', '/', '\', '|', '?', '*'))
+        if ($legal) {
+            [void]$sb.Append($c)
+            $prevUnderscore = $false
+        } elseif (-not $prevUnderscore) {
+            [void]$sb.Append('_')
+            $prevUnderscore = $true
+        }
+    }
+    $slug = $sb.ToString().Trim(' ', '.', '_')
+    if ([string]::IsNullOrWhiteSpace($slug)) { $slug = 'file' }
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash([System.Text.Encoding]::Unicode.GetBytes($LeafName))
+    } finally {
+        $sha.Dispose()
+    }
+    $hash = ([System.BitConverter]::ToString($hashBytes, 0, 4)).Replace('-', '').ToLowerInvariant()
+    $suffix = "-$hash$ext"
+    $maxBase = 240 - $suffix.Length
+    if ($slug.Length -gt $maxBase) {
+        $slug = $slug.Substring(0, $maxBase).Trim(' ', '.', '_')
+    }
+    return $slug + $suffix
+}
+
+function Get-BackupLeafRetryNames {
+    param([string]$LeafName)
+
+    $names = [System.Collections.Generic.List[string]]::new()
+    $stripped = Get-SafeBackupFileLeafName $LeafName
+    # The original leaf already failed. Retry it only when stripping lone
+    # surrogates produced a different, non-empty name.
+    if (-not [string]::IsNullOrWhiteSpace($stripped) -and $stripped -ne $LeafName) {
+        $names.Add($stripped)
+    }
+    $slug = Get-AsciiSlugBackupLeafName $LeafName
+    if (-not [string]::IsNullOrWhiteSpace($slug) -and -not $names.Contains($slug)) {
+        $names.Add($slug)
+    }
+    return $names
+}
+
+function Get-SafeBackupPathSegment {
+    param([string]$Segment)
+
+    $stripped = Get-SafeBackupFileLeafName $Segment
+    if (-not [string]::IsNullOrWhiteSpace($stripped)) { return $stripped }
+    return Get-AsciiSlugBackupLeafName $Segment
+}
+
+function Resolve-RobocopyReportedFiles {
+    param($Item, [string]$ReportedPath)
+
+    $result = [pscustomobject]@{ Files = @(); Note = $null }
+    if ([string]::IsNullOrWhiteSpace($ReportedPath)) {
+        $result.Note = 'ERROR 123 recovery skipped; robocopy did not report a source path.'
+        return $result
+    }
+
+    if (Test-Path -LiteralPath $ReportedPath -PathType Leaf) {
+        $result.Files = @(Get-Item -LiteralPath $ReportedPath -Force)
+        return $result
+    }
+
+    $root = if ($Item.IsDir) { $Item.Source } else { Split-Path -Parent $Item.Source }
+    if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) {
+        $result.Note = "ERROR 123 recovery skipped; source root missing for: $(Format-BackupPathForLog $ReportedPath)"
+        return $result
+    }
+
+    $want = Get-BackupPathSkeleton $ReportedPath
+    $found = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
+            (Get-BackupPathSkeleton $_.FullName) -eq $want
+        })
+    if ($found.Count -eq 0) {
+        $result.Note = "ERROR 123 recovery skipped; source not found for: $(Format-BackupPathForLog $ReportedPath)"
+        return $result
+    }
+
+    $unpaired = @($found | Where-Object { Test-BackupLeafUnpairedSurrogate $_.Name })
+    if ($unpaired.Count -gt 0) {
+        $result.Files = $unpaired
+        return $result
+    }
+    if ($found.Count -eq 1) {
+        $result.Files = @($found[0])
+        return $result
+    }
+
+    $result.Note = "ERROR 123 recovery skipped; $($found.Count) files match the logged path: $(Format-BackupPathForLog $ReportedPath)"
+    return $result
+}
+
+function Copy-BackupFileWithSafeName {
+    param(
+        [string]$SourcePath,
+        [string]$DestDir,
+        [System.Collections.Generic.List[string]]$Notes
+    )
+
+    $leaf = Split-Path -Leaf $SourcePath
+    $candidates = @(Get-BackupLeafRetryNames $leaf)
+    if ($candidates.Count -eq 0) {
+        $Notes.Add("ERROR 123 recovery failed for $(Format-BackupPathForLog $SourcePath): no safe destination name")
+        return $false
+    }
+
+    $srcItem = Get-Item -LiteralPath $SourcePath -Force
+    $lastError = $null
+    foreach ($cand in $candidates) {
+        $safeDest = Join-Path $DestDir $cand
+        try {
+            New-Item -ItemType Directory -Path $DestDir -Force -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath $SourcePath -Destination $safeDest -Force -ErrorAction Stop
+            $dstItem = Get-Item -LiteralPath $safeDest -Force -ErrorAction Stop
+            if ($dstItem.Length -ne $srcItem.Length) {
+                throw "copied length $($dstItem.Length) does not match source $($srcItem.Length)"
+            }
+            $Notes.Add("Recovered ERROR 123: $(Format-BackupPathForLog $SourcePath) -> $safeDest")
+            return $true
+        } catch {
+            $lastError = $_.Exception.Message
+            $Notes.Add("ERROR 123 destination rejected ($(Format-BackupPathForLog $cand)): $lastError")
+        }
+    }
+
+    $Notes.Add("ERROR 123 recovery failed for $(Format-BackupPathForLog $SourcePath): $lastError")
+    return $false
+}
+
+function Repair-RobocopyInvalidNameFailures {
+    param($Item, [string]$RobocopyText)
+
+    $recovered = 0
+    $notes = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrEmpty($RobocopyText)) { return 0 }
+
+    $reported = [System.Collections.Generic.List[string]]::new()
+    $sawError123 = $false
+    try {
+        $sawError123 = [bool]($RobocopyText -match 'ERROR 123')
+        if ($sawError123) {
+            foreach ($m in [regex]::Matches($RobocopyText, '(?m)ERROR 123.*Copying File (.+)$')) {
+                $reported.Add($m.Groups[1].Value.Trim())
+            }
+        }
+    } catch {
+        $sawError123 = $true
+        $notes.Add("ERROR 123 parse failed: $($_.Exception.Message)")
+    }
+
+    # Captured text sometimes hides the path (encoding, or a regex miss on a
+    # lone surrogate). Fall back to every unpaired-surrogate file in this item.
+    if ($sawError123 -and $reported.Count -eq 0) {
+        $root = if ($Item.IsDir) { $Item.Source } else { Split-Path -Parent $Item.Source }
+        if ($root -and (Test-Path -LiteralPath $root)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                if (Test-BackupLeafUnpairedSurrogate $f.Name) { $reported.Add($f.FullName) }
+            }
+        }
+        if ($reported.Count -eq 0) {
+            $notes.Add("ERROR 123 recovery skipped; could not parse a source path from robocopy output for $($Item.Source)")
+        }
+    }
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($reportedPath in $reported) {
+        $resolved = Resolve-RobocopyReportedFiles -Item $Item -ReportedPath $reportedPath
+        if ($resolved.Note) { $notes.Add($resolved.Note) }
+        foreach ($file in @($resolved.Files)) {
+            if (-not $seen.Add($file.FullName)) { continue }
+
+            $destDir = if ($Item.IsDir) { $Item.Dest } else { Split-Path -Parent $Item.Dest }
+            if ($Item.IsDir) {
+                $prefix = $Item.Source.TrimEnd('\')
+                $outside = -not $file.FullName.StartsWith($prefix + '\', [System.StringComparison]::OrdinalIgnoreCase)
+                if ($outside) {
+                    $notes.Add("ERROR 123 recovery skipped; resolved path is outside the mirror source: $(Format-BackupPathForLog $file.FullName)")
+                    continue
+                }
+                $rel = $file.FullName.Substring($prefix.Length).TrimStart('\')
+                $parentRel = Split-Path -Parent $rel
+                if ($parentRel) {
+                    foreach ($seg in ($parentRel -split '\\')) {
+                        if ($seg -eq '') { continue }
+                        $destDir = Join-Path $destDir (Get-SafeBackupPathSegment $seg)
+                    }
+                }
+            }
+
+            if (Copy-BackupFileWithSafeName -SourcePath $file.FullName -DestDir $destDir -Notes $notes) {
+                $recovered++
+            }
+        }
+    }
+
+    if ($notes.Count -gt 0) {
+        Add-Content -Path $detailedLog -Value ($notes -join "`n")
+    }
+    return $recovered
+}
+
 function Invoke-ItemMirror {
     param($Item, [switch]$ListOnly)
 
@@ -217,19 +520,33 @@ function Invoke-ItemMirror {
         $bytes = 1..6 | ForEach-Object { [int64]$Matches[$_] }
     }
 
-    if (-not $ListOnly) { Add-Content -Path $detailedLog -Value "--- $($Item.Source)`n$text" }
+    $recovered = 0
+    if (-not $ListOnly) {
+        Add-Content -Path $detailedLog -Value "--- $($Item.Source)`n$text"
+        if ($rc -ge 8) {
+            $recovered = Repair-RobocopyInvalidNameFailures -Item $Item -RobocopyText $text
+        }
+    }
+
+    $failed = $files[4]
+    $copied = $files[1]
+    if ($recovered -gt 0) {
+        $failed = [Math]::Max(0, $failed - $recovered)
+        $copied += $recovered
+    }
 
     [pscustomobject]@{
         Name        = $Item.Source
         Total       = $files[0]
-        Copied      = $files[1]
-        Failed      = $files[4]
+        Copied      = $copied
+        Failed      = $failed
         Extras      = $files[5]
         Bytes       = $bytes[0]
         BytesCopied = $bytes[1]
         ExitCode    = $rc
+        Recovered   = $recovered
         # robocopy exit codes of 8 or higher mean at least one failure
-        HadError    = ($rc -ge 8)
+        HadError    = ($failed -gt 0)
         # Source has no files but destination does: refuse to purge it with /MIR
         EmptySource = ($Item.IsDir -and $files[0] -eq 0 -and $files[5] -gt 0)
     }
@@ -483,12 +800,16 @@ for ($i = 0; $i -lt $items.Count; $i++) {
     $r = Invoke-ItemMirror -Item $items[$i]
     $copied += $r.Copied
     $removed += $r.Extras
+    if ($r.Recovered -gt 0) {
+        Write-Host "  Recovered $($r.Recovered) file(s) with invalid names (sanitized copy): $($items[$i].Source)" -ForegroundColor Yellow
+    }
     if ($r.HadError -or $r.Failed -gt 0) {
         $failures++
         Write-Host "  FAILED (robocopy exit $($r.ExitCode)): $($items[$i].Source)" -ForegroundColor Red
     }
 }
-Write-Host "  Files copied: $copied | Removed from mirror: $removed | Failed items: $failures | Skipped: $skipped" -ForegroundColor Green
+$summaryColor = if ($failures -gt 0 -or $skipped -gt 0) { "Yellow" } else { "Green" }
+Write-Host "  Files copied: $copied | Removed from mirror: $removed | Failed items: $failures | Skipped: $skipped" -ForegroundColor $summaryColor
 
 Write-Host ""
 Write-Host "Writing package manifests..." -ForegroundColor Cyan

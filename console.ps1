@@ -7,7 +7,7 @@ param(
 )
 
 # Version constant
-$script:ConsoleVersion = "1.24.10"
+$script:ConsoleVersion = "1.24.11"
 
 # Detect environment based on script path
 $scriptPath = $PSScriptRoot
@@ -6838,8 +6838,18 @@ function Invoke-BackupScript {
         } else {
             & $backupScriptPath
         }
+        $exitCode = $LASTEXITCODE
         Write-Host ""
-        Write-Host "✅ $Description completed successfully!" -ForegroundColor Green
+        switch ($exitCode) {
+            0 { Write-Host "✅ $Description completed successfully!" -ForegroundColor Green }
+            2 {
+                Write-Host "⚠️ $Description finished with problems (exit $exitCode)." -ForegroundColor Red
+                Write-Host "   See modules\backup-dev\backup-dev.log and backup-history.log." -ForegroundColor Gray
+            }
+            default {
+                Write-Host "❌ $Description failed (exit $exitCode)." -ForegroundColor Red
+            }
+        }
     }
     catch {
         Write-Host ""
