@@ -131,6 +131,18 @@ pwsh -NoProfile -File modules\backup-dev\backup-dev.ps1 --dry-run
 Exit codes: `0` success, `1` configuration or environment error, `2` completed
 with failed or skipped items.
 
+**Robocopy ERROR 123 on mirror:** Usually a source filename contains an invalid
+Unicode character (often an unpaired UTF-16 surrogate from an email export).
+NTFS may still store the file, but Google Drive and other sync targets reject
+the same path. Robocopy's captured output replaces those characters with `?`,
+so the path in the log is not a real path. The retry matches that `?` skeleton
+back to the file, copies it with lone surrogates removed, and if that name is
+still rejected, copies it again as an ASCII-only leaf plus a short hash of the
+original name. A successful retry is logged in `backup-dev.log` and is not
+counted as a failed mirror item. `/MIR` treats the sanitized name as an extra
+and removes it on the next run; the retry writes it back afterward. Fix the
+source filename in the exporting tool when possible so mirror paths match.
+
 ## Backup layout
 
 ```text
