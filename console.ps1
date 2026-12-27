@@ -7,7 +7,7 @@ param(
 )
 
 # Version constant
-$script:ConsoleVersion = "1.24.11"
+$script:ConsoleVersion = "1.24.12"
 
 # Detect environment based on script path
 $scriptPath = $PSScriptRoot
@@ -157,6 +157,34 @@ function Restore-ConsoleState {
 
     # Write a newline to ensure clean prompt rendering
     Write-Host ""
+}
+
+function Reset-ConsoleForMenu {
+    <#
+    .SYNOPSIS
+    Clears direct-console output (winget deployment progress, scoop bars) that can survive Clear-Host.
+    #>
+    $esc = [char]27
+    if ($Host.UI.SupportsVirtualTerminal) {
+        [Console]::Out.Write("${esc}[0m${esc}[?25h")
+    }
+    [Console]::ResetColor()
+    while ([Console]::KeyAvailable) {
+        [Console]::ReadKey($true) | Out-Null
+    }
+    try {
+        [Console]::Clear()
+    }
+    catch {
+        Clear-Host
+    }
+    [Console]::CursorVisible = $true
+    try {
+        $host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates 0, 0
+    }
+    catch {
+        # Host may not support cursor positioning
+    }
 }
 
 # ==========================================
@@ -1535,6 +1563,100 @@ function Invoke-WingetUpgradeViaLimitedScheduledTask {
     }
 }
 
+function Invoke-WingetProcess {
+    <#
+    .SYNOPSIS
+    Runs winget in a hidden console so deployment progress does not paint our interactive buffer.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$WingetArguments,
+
+        [scriptblock]$OutputFilter = {
+            param($line)
+            if ($line -match '^\s*$') { return }
+            if ($line -match '^Deployment operation progress:') { return }
+            Write-Host "  $line" -ForegroundColor DarkGray
+        }
+    )
+
+    $wingetExe = (Get-Command winget -ErrorAction Stop).Source
+    $tempOut = [System.IO.Path]::GetTempFileName()
+    $tempErr = [System.IO.Path]::GetTempFileName()
+    $ansiPattern = [System.Text.RegularExpressions.Regex]'\x1B\[[0-9;]*[a-zA-Z]'
+    $exitCode = 1
+
+    $readNewLines = {
+        param(
+            [string]$Path,
+            [ref]$Offset
+        )
+
+        if (-not (Test-Path -LiteralPath $Path)) {
+            return @()
+        }
+
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            $stream.Position = $Offset.Value
+            $reader = [System.IO.StreamReader]::new($stream)
+            while ($null -ne ($raw = $reader.ReadLine())) {
+                $normalized = $ansiPattern.Replace($raw, '').Trim()
+                if ($normalized.Length -gt 0) {
+                    [void]$lines.Add($normalized)
+                }
+            }
+            $Offset.Value = $stream.Position
+            $reader.Dispose()
+        }
+        finally {
+            $stream.Dispose()
+        }
+        return $lines
+    }
+
+    try {
+        $proc = Start-Process -FilePath $wingetExe -ArgumentList $WingetArguments -PassThru `
+            -WindowStyle Hidden -RedirectStandardOutput $tempOut -RedirectStandardError $tempErr
+
+        $stdoutOffset = 0L
+        $stderrOffset = 0L
+
+        while (-not $proc.HasExited) {
+            foreach ($line in (& $readNewLines -Path $tempOut -Offset ([ref]$stdoutOffset))) {
+                & $OutputFilter $line
+            }
+            foreach ($line in (& $readNewLines -Path $tempErr -Offset ([ref]$stderrOffset))) {
+                & $OutputFilter $line
+            }
+            Start-Sleep -Milliseconds 100
+        }
+
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+
+        foreach ($line in (& $readNewLines -Path $tempOut -Offset ([ref]$stdoutOffset))) {
+            & $OutputFilter $line
+        }
+        foreach ($line in (& $readNewLines -Path $tempErr -Offset ([ref]$stderrOffset))) {
+            & $OutputFilter $line
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $tempOut, $tempErr -Force -ErrorAction SilentlyContinue
+    }
+
+    $global:LASTEXITCODE = $exitCode
+    return $exitCode
+}
+
 function Invoke-WingetPackageUpgrade {
     [CmdletBinding()]
     param(
@@ -1639,12 +1761,7 @@ function Invoke-WingetPackageUpgrade {
         }
     }
 
-    # Capture winget stdout/stderr so it is not returned as function output (breaks exit-code checks).
-    $wingetOutput = & winget @wingetArgs 2>&1 | Out-String
-    if ($wingetOutput.Trim().Length -gt 0) {
-        Write-Host $wingetOutput.TrimEnd()
-    }
-    return [int]$LASTEXITCODE
+    return Invoke-WingetProcess -WingetArguments $wingetArgs
 }
 
 function Test-CheckboxItemSelectable {
@@ -3103,66 +3220,71 @@ function Select-PackagesToUpdate {
 
     Write-Host "Installing $($selectedPackages.Count) packages...`n" -ForegroundColor Cyan
 
-    foreach ($pkg in $selectedPackages) {
-        Write-Host "→ Updating $($pkg.Name) ($($pkg.Manager))..." -ForegroundColor Yellow
+    try {
+        foreach ($pkg in $selectedPackages) {
+            Write-Host "→ Updating $($pkg.Name) ($($pkg.Manager))..." -ForegroundColor Yellow
 
-        try {
-            if ($pkg.Manager -eq "Scoop") {
-                Invoke-ScoopPackageUpdate -PackageName $pkg.Name -ExpectedVersion $pkg.NewVersion
-            } elseif ($pkg.Manager -eq "npm") {
-                if ($pkg.Unselectable) {
-                    Write-Host "  ⚠️  Skipped $($pkg.Name): $($pkg.BlockReason)" -ForegroundColor Yellow
-                } else {
-                    npm install -g "$($pkg.Name)@$($pkg.NewVersion)"
-                    if ($LASTEXITCODE -eq 0) {
+            try {
+                if ($pkg.Manager -eq "Scoop") {
+                    Invoke-ScoopPackageUpdate -PackageName $pkg.Name -ExpectedVersion $pkg.NewVersion
+                } elseif ($pkg.Manager -eq "npm") {
+                    if ($pkg.Unselectable) {
+                        Write-Host "  ⚠️  Skipped $($pkg.Name): $($pkg.BlockReason)" -ForegroundColor Yellow
+                    } else {
+                        npm install -g "$($pkg.Name)@$($pkg.NewVersion)"
+                        if ($LASTEXITCODE -eq 0) {
+                            Write-Host "  ✅ $($pkg.Name) updated successfully" -ForegroundColor Green
+                        } else {
+                            Write-Host "  ❌ $($pkg.Name) update failed (exit $LASTEXITCODE)" -ForegroundColor Red
+                        }
+                    }
+                } elseif ($pkg.Manager -eq "winget") {
+                    $wingetExit = Invoke-WingetPackageUpgrade -PackageId $pkg.Name -TargetVersion $pkg.NewVersion
+                    if ($wingetExit -is [array]) {
+                        $wingetExit = ($wingetExit | Select-Object -Last 1)
+                    }
+                    try {
+                        $wingetExit = [int]$wingetExit
+                    }
+                    catch {
+                        $wingetExit = 1
+                    }
+                    if ($wingetExit -eq 0) {
                         Write-Host "  ✅ $($pkg.Name) updated successfully" -ForegroundColor Green
                     } else {
-                        Write-Host "  ❌ $($pkg.Name) update failed (exit $LASTEXITCODE)" -ForegroundColor Red
+                        Write-Host "  ❌ $($pkg.Name) update failed (exit $wingetExit)" -ForegroundColor Red
                     }
-                }
-            } elseif ($pkg.Manager -eq "winget") {
-                $wingetExit = Invoke-WingetPackageUpgrade -PackageId $pkg.Name -TargetVersion $pkg.NewVersion
-                if ($wingetExit -is [array]) {
-                    $wingetExit = ($wingetExit | Select-Object -Last 1)
-                }
-                try {
-                    $wingetExit = [int]$wingetExit
-                }
-                catch {
-                    $wingetExit = 1
-                }
-                if ($wingetExit -eq 0) {
-                    Write-Host "  ✅ $($pkg.Name) updated successfully" -ForegroundColor Green
-                } else {
-                    Write-Host "  ❌ $($pkg.Name) update failed (exit $wingetExit)" -ForegroundColor Red
-                }
-            } elseif ($pkg.Manager -eq "pip") {
-                # pip itself requires special update command
-                if ($pkg.Name -eq "pip") {
-                    $pipOutput = python.exe -m pip install --upgrade pip 2>&1 | Out-String
-                    if ($pipOutput.Trim().Length -gt 0) {
-                        Write-Host $pipOutput.TrimEnd()
-                    }
-                    Write-PipUpgradeResult -PackageName $pkg.Name -PipOutput $pipOutput -ExitCode $LASTEXITCODE
-                } elseif ($pkg.Unselectable) {
-                    Write-Host "  ⚠️  Skipped $($pkg.Name): $($pkg.BlockReason)" -ForegroundColor Yellow
-                } else {
-                    $blockReason = Get-PipUpgradeBlockReason -PackageName $pkg.Name -ConstrainedPackages $constrainedPackages -TargetVersion $pkg.NewVersion
-                    if ($blockReason) {
-                        Write-Host "  ⚠️  Skipped $($pkg.Name): $blockReason" -ForegroundColor Yellow
-                    } else {
-                        $pipOutput = pip install --upgrade --upgrade-strategy only-if-needed $pkg.Name 2>&1 | Out-String
+                } elseif ($pkg.Manager -eq "pip") {
+                    # pip itself requires special update command
+                    if ($pkg.Name -eq "pip") {
+                        $pipOutput = python.exe -m pip install --upgrade pip 2>&1 | Out-String
                         if ($pipOutput.Trim().Length -gt 0) {
                             Write-Host $pipOutput.TrimEnd()
                         }
                         Write-PipUpgradeResult -PackageName $pkg.Name -PipOutput $pipOutput -ExitCode $LASTEXITCODE
+                    } elseif ($pkg.Unselectable) {
+                        Write-Host "  ⚠️  Skipped $($pkg.Name): $($pkg.BlockReason)" -ForegroundColor Yellow
+                    } else {
+                        $blockReason = Get-PipUpgradeBlockReason -PackageName $pkg.Name -ConstrainedPackages $constrainedPackages -TargetVersion $pkg.NewVersion
+                        if ($blockReason) {
+                            Write-Host "  ⚠️  Skipped $($pkg.Name): $blockReason" -ForegroundColor Yellow
+                        } else {
+                            $pipOutput = pip install --upgrade --upgrade-strategy only-if-needed $pkg.Name 2>&1 | Out-String
+                            if ($pipOutput.Trim().Length -gt 0) {
+                                Write-Host $pipOutput.TrimEnd()
+                            }
+                            Write-PipUpgradeResult -PackageName $pkg.Name -PipOutput $pipOutput -ExitCode $LASTEXITCODE
+                        }
                     }
                 }
+            } catch {
+                Write-Host "  ❌ Error updating $($pkg.Name): $_" -ForegroundColor Red
             }
-        } catch {
-            Write-Host "  ❌ Error updating $($pkg.Name): $_" -ForegroundColor Red
+            Write-Host ""
         }
-        Write-Host ""
+    }
+    finally {
+        Reset-ConsoleForMenu
     }
 
     Write-Host "✅ Update process complete!" -ForegroundColor Green
@@ -6125,7 +6247,7 @@ function Show-ArrowMenu {
     $key = $null
 
     do {
-        Clear-Host
+        Reset-ConsoleForMenu
 
         # Display optional header lines before the menu
         if ($HeaderLines.Count -gt 0) {
