@@ -20,6 +20,15 @@ All notable changes to this project have been documented during development.
 
 ## Version History
 
+### v1.24.12 (2026-12-27)
+
+**Bug Fixes:**
+- **Winget deployment progress artifacts** — Winget MSVC deployment lines could paint yellow/status text into the interactive console buffer. Upgrades now run in a hidden process with filtered output; deployment progress lines are dropped.
+- **Console reset after Manage Updates** — After a batch of package updates, the console is reset (VT attributes, colors, cursor) so leftover winget/scoop output does not bleed into the next menu.
+- **Menu redraw** — `Show-ArrowMenu` uses the same console reset instead of `Clear-Host` alone so arrow menus start from a clean buffer.
+
+**Note:** Staged MSI installs may still trigger Bit9 alerts during bootstrap even when the install succeeds; that is environmental, not a console defect.
+
 ### v1.24.11 (2026-12-18)
 
 **Bug Fixes:**
